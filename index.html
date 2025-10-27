@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Catch the Falling Objects</title>
+<style>
+  :root{
+    --bg:#333; --text:#fff; --muted:#cbd5e1;
+    --good:#3aa7ff; --bad:#ef4444; --paddle:#22c55e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial;
+       display:grid;place-items:center;min-height:100dvh;padding:18px;}
+  .wrap{width:min(840px,96vw);background:rgba(255,255,255,.06);
+        border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:18px;}
+  h1{margin:0 0 8px;font-size:clamp(20px,2.5vw + 12px,32px)}
+  p.sub{margin:0 0 10px;color:var(--muted)}
+  .grid{display:grid;grid-template-columns:1fr 160px;gap:10px}
+  input{width:100%;background:#0b1220;color:var(--text);
+        border:1px solid rgba(255,255,255,.2);padding:12px 14px;border-radius:12px;}
+  button{border:0;border-radius:12px;cursor:pointer;padding:12px 14px;font-weight:700;
+         background:linear-gradient(90deg,#10b981,#22c55e);color:#062016}
+  button.ghost{background:transparent;color:var(--muted);border:1px dashed rgba(255,255,255,.25)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+  .hud{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0;color:var(--muted)}
+  .hud b{color:var(--text)}
+  /* Give canvas a CSS height for layout; JS will set its pixel size */
+  canvas{width:100%;height:460px;background:#0b1220;border-radius:14px;display:block}
+  .hidden{display:none !important}
+  footer{margin-top:10px;color:var(--muted);font-size:12px;text-align:center}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>🕹️ Catch the Falling Objects</h1>
+    <p class="sub">Move the paddle to catch blue circles (+10). Avoid red squares (–5). You have 30 seconds!</p>
+
+    <!-- Setup -->
+    <section id="setup">
+      <div class="grid">
+        <input id="playerName" type="text" placeholder="Enter your name…" autocomplete="off" />
+        <button id="startBtn">Start Game</button>
+      </div>
+      <div class="row">
+        <button id="demoBtn" class="ghost">Use Demo Name</button>
+      </div>
+    </section>
+
+    <!-- Game UI -->
+    <section id="ui" class="hidden">
+      <div class="hud">
+        <span>Player: <b id="nameLabel"></b></span>
+        <span>Score: <b id="scoreLabel">0</b></span>
+        <span>Time: <b id="timeLabel">30.0</b>s</span>
+      </div>
+      <canvas id="game" width="800" height="460" aria-label="Game canvas"></canvas>
+      <div class="row">
+        <button id="againBtn" class="hidden">Play Again</button>
+        <button id="changeBtn" class="ghost hidden">Change Name</button>
+      </div>
+      <footer>Tip: Move your mouse (or drag on touch) to control the paddle.</footer>
+    </section>
+  </div>
+
+<script>
+(() => {
+  // Elements
+  const setup = document.getElementById('setup');
+  const startBtn = document.getElementById('startBtn');
+  const demoBtn  = document.getElementById('demoBtn');
+  const nameInput= document.getElementById('playerName');
+
+  const ui       = document.getElementById('ui');
+  const nameLbl  = document.getElementById('nameLabel');
+  const scoreLbl = document.getElementById('scoreLabel');
+  const timeLbl  = document.getElementById('timeLabel');
+  const againBtn = document.getElementById('againBtn');
+  const changeBtn= document.getElementById('changeBtn');
+
+  const canvas   = document.getElementById('game');
+  const ctx      = canvas.getContext('2d');
+
+  // Fit canvas to CSS size (call whenever UI becomes visible or window resizes)
+  const fitCanvas = () => {
+    const ratio = window.devicePixelRatio || 1;
+    const cssW  = canvas.clientWidth || 800;
+    const cssH  = canvas.clientHeight || 460;
+    canvas.width  = Math.round(cssW * ratio);
+    canvas.height = Math.round(cssH * ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+  };
+  window.addEventListener('resize', fitCanvas);
+
+  // Game state
+  const S = {
+    running:false, over:false, last:0,
+    name:"", score:0, time:30, spawnAcc:0,
+    paddle:{ x:400, y:442, w:120, h:14 },
+    objects:[]
+  };
+
+  const SPAWN_MS = 550, MIN_GAP = 36, GOOD_P = 0.7;
+  const SPEED_BASE = 120, SPEED_GROW = 26;
+
+  // Pointer controls
+  const pointerX = (e)=>{
+    const r = canvas.getBoundingClientRect();
+    const x = (e.touches? e.touches[0].clientX : e.clientX) - r.left;
+    return Math.max(0, Math.min(canvas.clientWidth, x));
+  };
+  const movePad = x=>{
+    const w = S.paddle.w;
+    S.paddle.x = Math.max(w/2, Math.min(canvas.clientWidth - w/2, x));
+  };
+  canvas.addEventListener('mousemove', e=> movePad(pointerX(e)));
+  canvas.addEventListener('touchstart', e=>{ movePad(pointerX(e)); e.preventDefault(); }, {passive:false});
+  canvas.addEventListener('touchmove',  e=>{ movePad(pointerX(e)); e.preventDefault(); }, {passive:false});
+
+  // Helpers
+  const rand = (a,b)=> Math.random()*(b-a)+a;
+  const spawn = ()=>{
+    let x, tries=0;
+    do{
+      x = rand(20, canvas.clientWidth-20);
+      if(++tries>20) break;
+    }while(S.objects.some(o=> Math.abs(o.x-x) < MIN_GAP));
+
+    const good = Math.random()<GOOD_P;
+    S.objects.push({kind: good?'good':'bad', x, y:-20, r: good?12:14, gone:false});
+  };
+  const collideCircleRect = (cx,cy,r, rx,ry,rw,rh)=>{
+    const px = Math.max(rx, Math.min(cx, rx+rw));
+    const py = Math.max(ry, Math.min(cy, ry+rh));
+    const dx = cx-px, dy = cy-py;
+    return (dx*dx+dy*dy) <= r*r;
+  };
+  const collideSquareRect = (sx,sy,hs, rx,ry,rw,rh)=>{
+    const L=sx-hs,T=sy-hs,SZ=hs*2;
+    return !(L+SZ<rx || L>rx+rw || T+SZ<ry || T>ry+rh);
+  };
+
+  // Draw
+  const draw = ()=>{
+    ctx.clearRect(0,0,canvas.clientWidth,canvas.clientHeight);
+    // paddle
+    ctx.fillStyle = getCSS('--paddle');
+    const px = S.paddle.x - S.paddle.w/2, py = S.paddle.y - S.paddle.h/2;
+    ctx.fillRect(px,py,S.paddle.w,S.paddle.h);
+    // objects
+    for(const o of S.objects){
+      if(o.kind==='good'){
+        ctx.fillStyle = getCSS('--good');
+        ctx.beginPath(); ctx.arc(o.x,o.y,o.r,0,Math.PI*2); ctx.fill();
+      }else{
+        ctx.fillStyle = getCSS('--bad');
+        const s=o.r*2; ctx.fillRect(o.x-o.r,o.y-o.r,s,s);
+      }
+    }
+    // overlay
+    if(S.over){
+      ctx.fillStyle = "rgba(0,0,0,.5)";
+      ctx.fillRect(0,0,canvas.clientWidth,canvas.clientHeight);
+      ctx.fillStyle = "#fff";
+      ctx.textAlign="center"; ctx.textBaseline="middle";
+      ctx.font = `bold ${Math.max(28, canvas.clientWidth*0.05)}px system-ui`;
+      ctx.fillText("GAME OVER", canvas.clientWidth/2, canvas.clientHeight/2 - 26);
+      ctx.font = `600 ${Math.max(18, canvas.clientWidth*0.03)}px system-ui`;
+      ctx.fillText(`Final Score: ${S.score}`, canvas.clientWidth/2, canvas.clientHeight/2 + 16);
+    }
+  };
+
+  // Update
+  const update = (dt)=>{
+    if(!S.running) return;
+    S.time = Math.max(0, S.time - dt);
+    timeLbl.textContent = S.time.toFixed(1);
+
+    S.spawnAcc += dt*1000;
+    const interval = Math.max(260, SPAWN_MS - (30 - S.time)*6);
+    while(S.spawnAcc >= interval){ S.spawnAcc -= interval; spawn(); }
+
+    const speed = SPEED_BASE + (30 - S.time)*SPEED_GROW/10;
+    const pr = {x:S.paddle.x-S.paddle.w/2, y:S.paddle.y-S.paddle.h/2, w:S.paddle.w, h:S.paddle.h};
+
+    for(const o of S.objects){
+      o.y += speed*dt;
+      if(!o.gone){
+        const hit = o.kind==='good'
+          ? collideCircleRect(o.x,o.y,o.r, pr.x,pr.y,pr.w,pr.h)
+          : collideSquareRect(o.x,o.y,o.r, pr.x,pr.y,pr.w,pr.h);
+        if(hit){
+          o.gone = true;
+          S.score = Math.max(0, S.score + (o.kind==='good'? 10 : -5));
+          scoreLbl.textContent = S.score;
+        }
+      }
+    }
+    S.objects = S.objects.filter(o=> !o.gone && o.y < canvas.clientHeight+40);
+
+    if(S.time<=0){
+      S.running=false; S.over=true;
+      againBtn.classList.remove('hidden');
+      changeBtn.classList.remove('hidden');
+    }
+  };
+
+  // CSS var helper
+  const getCSS = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  // Main loop
+  const loop = (t)=>{
+    if(!S.last) S.last = t;
+    const dt = Math.min(0.05, (t - S.last)/1000); // cap delta
+    S.last = t;
+    if(S.running) update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+
+  // Start/reset
+  const startGame = ()=>{
+    const name = (nameInput.value||"").trim();
+    if(!name){ alert("Please enter your name."); return; }
+    nameLbl.textContent = name;
+
+    setup.classList.add('hidden');
+    ui.classList.remove('hidden');
+
+    // IMPORTANT: fit after un-hiding so clientWidth/Height are correct
+    fitCanvas();
+
+    // Reset state
+    S.running=true; S.over=false; S.last=0; S.spawnAcc=0;
+    S.name=name; S.score=0; S.time=30; S.objects=[];
+    scoreLbl.textContent=0; timeLbl.textContent=S.time.toFixed(1);
+    S.paddle.x = canvas.clientWidth/2; S.paddle.y = canvas.clientHeight-18;
+
+    againBtn.classList.add('hidden');
+    changeBtn.classList.add('hidden');
+  };
+
+  const backToSetup = ()=>{
+    ui.classList.add('hidden');
+    setup.classList.remove('hidden');
+    nameInput.focus();
+  };
+
+  // Events
+  startBtn.addEventListener('click', startGame);
+  demoBtn.addEventListener('click', ()=>{ nameInput.value="Player One"; nameInput.focus(); });
+  againBtn.addEventListener('click', startGame);
+  changeBtn.addEventListener('click', backToSetup);
+})();
+</script>
+</body>
+</html>
